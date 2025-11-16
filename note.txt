@@ -1,0 +1,38 @@
+Giờ tôi có 1 cái folder chưa các file data và 1 table ghi thông tin đường dẫn các file data đó trên s3, với các trạng thái:
+    - new: là file vừa được tạo
+    - extracted: là đã qua step tranform của pipe line etl
+    - extract_error: là đã qua step tranform của pipe line etl nhưng bị lỗi, log lỗi vào column logs.
+
+Giờ t cần build 1 cái project pipe line etl.
+Trong project này sẽ gồm 3 phase: extract, transform, load.
+
+Database gồm:
+- light.controls_data_files: để quản lý status xử lý các files
+- light.controls_data_checkpoints(code, data_upto_ts, updated_at): quản lý thông tin checkpoint, xem đã xử lý dữ liệu được đến đâu.
+    + code sẽ có: 
+        - stg.hcm cho khu vực hcm dùng lúc tranform data từ stg_weathers_raw sang stg_weathers_daily
+        - stg.dn cho khu vực đà nẵng dùng lúc tranform data từ stg_weathers_raw sang stg_weathers_daily
+        - dw.hcm cho khu vực hcm dùng lúc load data từ stg_weathers_daily sang dw_weathers
+        - dw.dn cho khu vực đà nẵng dùng lúc load data từ stg_weathers_daily sang dw_weathers
+- light.stg_weathers_raw: insert data raw từ mấy cái file trên s3, có link tới file id ở light.controls_data_files
+- light.stg_weathers_daily: dùng ở step transform, xử lý dữ liệu từ light.stg_weathers_raw
+- light.dw_weathers: dữ liệu cuối cùng
+- light.dw_dim_location: dữ liệu dimension cho khu vực đà nẵng (DN), hồ chí minh (HCM), dùng lat_long làm primary key để upsert, nhớ làm tròn để mapping được.
+
+
+1. Phase extract:
+- Đọc từ table light.controls_data_files, để fetch ra những record có status new, rồi lấy path đó lên s3 get file đó về, rồi ghi data vào 1 table light.stg_weathers_raw.
+- Xong sẽ update record light.controls_data_files sang extracted, nếu có lỗi thì update status extract_error, và ghi lỗi vào column light.controls_data_files.logs
+- Phase này thì không tương tác gì với checkpoints hết, chỉ làm việc với status file
+
+2. Phase transform:
+- Đọc table light.controls_data_checkpoints, lấy những records ở light.stg_weathers_raw theo code ứng với code của checkpoint là hcm hay dn, join với dw_dim_location có weathers_ts lớn hơn light.controls_data_checkpoints.data_upto_ts để xử lý.
+- Join với light.dw_dim_location để chuẩn hóa dữ liệu mapping data.
+- Xử lý data như group theo daily hay gì đó, rồi insert vào 1 table khác như light.stg_weathers_daily.
+- Ở light.stg_weathers_daily là data đã đi theo light.dw_dim_location rồi nha.
+- Update checkpoint
+
+3. Phase load:
+- Upsert data từ table light.stg_weathers_daily vào light.dw_weathers theo location_id, forecast_date
+- Insert succeeded data thì cập nhật checkpoints. Lấy max(weathers_ts) của batch dữ liệu đã được xử lý ở light.stg_weathers_daily để cập nhật lại theo code light.controls_data_checkpoints
+- Dọn data ở staging theo checkpoint đi.
